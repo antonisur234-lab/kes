@@ -1511,7 +1511,7 @@ async function prepareImage(file) {
   try {
     const img = await loadImage(src);
     const W = img.naturalWidth, H = img.naturalHeight; if (!W || !H) throw new Error('empty');
-    const k = Math.min(1, 1568 / Math.max(W, H));
+    const k = Math.min(1, 1280 / Math.max(W, H));
     const c = document.createElement('canvas'); c.width = Math.round(W * k); c.height = Math.round(H * k);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
     const blob = await new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('blob')), 'image/jpeg', .86));
@@ -1542,7 +1542,6 @@ const TIER_MODELS = {
   default: ['gemini-flash-latest', 'gemini-flash-lite-latest'],
   complex: ['gemini-pro-latest', 'gemini-flash-latest']
 };
-const modelCache = {};
 let memKey = '';
 function getKey() { if (memKey) return memKey; try { return localStorage.getItem(KEY_LS) || ''; } catch (e) { return ''; } }
 function setKey(k) {
@@ -1595,33 +1594,45 @@ async function callGemini(model, body, key, signal) {
   if (s >= 500) throw aiErr('overloaded', msg, s);
   throw aiErr('upstream_error', msg, s);
 }
-async function discoverModel(key, fam) {
+const sleep = (ms, signal) => new Promise((res, rej) => {
+  const t = setTimeout(res, ms);
+  if (signal) signal.addEventListener('abort', () => { clearTimeout(t); rej(aiErr('cancelled')); }, { once: true });
+});
+async function listModels(key) {
   try {
     const r = await fetch(`${GEMINI}models?pageSize=1000`, { headers: { 'x-goog-api-key': key } });
-    if (!r.ok) return null;
+    if (!r.ok) return [];
     const j = await r.json();
-    const pat = fam === 'pro' ? /^gemini-(\d+(?:\.\d+)?)-pro(?:-preview)?$/ : fam === 'lite' ? /^gemini-(\d+(?:\.\d+)?)-flash-lite(?:-preview)?$/ : /^gemini-(\d+(?:\.\d+)?)-flash(?:-preview)?$/;
-    const best = (j.models || [])
-      .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
-      .map(m => { const n = String(m.name || '').replace(/^models\//, ''), x = n.match(pat); return x ? [parseFloat(x[1]) - (/preview/.test(n) ? .01 : 0), n] : null; })
-      .filter(Boolean).sort((a, b) => b[0] - a[0])[0];
-    return best ? best[1] : null;
-  } catch (e) { return null; }
+    return (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => String(m.name || '').replace(/^models\//, ''));
+  } catch (e) { return []; }
+}
+// konkretne modele z konta: najpierw rodzina pasująca do dokładności, potem najnowsza wersja, stabilne przed testowymi
+function rankModels(names, tier) {
+  const want = tier === 'complex' ? { pro: 3, flash: 2, 'flash-lite': 1 } : tier === 'quick' ? { 'flash-lite': 3, flash: 2 } : { flash: 3, 'flash-lite': 2 };
+  return names.map(n => {
+    const x = n.match(/^gemini-(\d+(?:\.\d+)?)-(flash-lite|flash|pro)(-preview[\w-]*)?$/);
+    if (!x || !want[x[2]]) return null;
+    return { n, score: want[x[2]] * 1000 + parseFloat(x[1]) * 10 - (x[3] ? 5 : 0) };
+  }).filter(Boolean).sort((a, b) => b.score - a.score).map(x => x.n);
 }
 async function aiJSON(prompt, blob, signal) {
   const key = getKey();
   if (!key) throw aiErr('no_key');
   const parts = [{ text: prompt }];
   if (blob) parts.push({ inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToB64(blob) } });
-  const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: .2, responseMimeType: 'application/json' } };
-  const chain = TIER_MODELS[state.profile.aiTier] || TIER_MODELS.default;
-  let last = null;
-  for (const alias of chain) {
-    let model = modelCache[alias] || alias;
-    last = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+  const tier = state.profile.aiTier || 'default';
+  let queue = (TIER_MODELS[tier] || TIER_MODELS.default).slice(), listed = false, last = null;
+  const seen = new Set(), tried = [];
+  while (queue.length && tried.length < 7) {
+    const model = queue.shift();
+    if (seen.has(model)) continue;
+    seen.add(model);
+    // błąd serwera: dwie kolejne próby z przerwą, ostatnia bez wymuszonego formatu JSON
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const gen = { temperature: .2 };
+      if (attempt < 2) gen.responseMimeType = 'application/json';
       try {
-        const j = await callGemini(model, body, key, signal);
+        const j = await callGemini(model, { contents: [{ role: 'user', parts }], generationConfig: gen }, key, signal);
         const cand = j.candidates && j.candidates[0];
         if (!cand) throw aiErr(j.promptFeedback && j.promptFeedback.blockReason ? 'refused' : 'empty_completion');
         if (/SAFETY|PROHIBITED|BLOCKLIST/.test(cand.finishReason || '')) throw aiErr('refused');
@@ -1629,17 +1640,16 @@ async function aiJSON(prompt, blob, signal) {
         if (!text.trim()) throw aiErr('empty_completion');
         return parseJSONLoose(text);
       } catch (e) {
-        if (e.code === 'no_model' && attempt === 0) {
-          const found = await discoverModel(key, /pro/.test(alias) ? 'pro' : /lite/.test(alias) ? 'lite' : 'flash');
-          if (found && found !== model) { modelCache[alias] = model = found; continue; }
-        }
         last = e;
+        if (e.code === 'overloaded' && attempt < 2) { await sleep(1200 * (attempt + 1), signal); continue; }
         break;
       }
     }
-    // brak modelu albo wyczerpany limit: próbuję następnego, lżejszego modelu
-    if (!last || !['no_model', 'rate_limited', 'overloaded'].includes(last.code)) throw last || aiErr('upstream_error');
+    tried.push(`${model} (${last.status || last.code})`);
+    if (!['no_model', 'rate_limited', 'overloaded'].includes(last.code)) break;
+    if (!queue.length && !listed) { listed = true; queue = rankModels(await listModels(key), tier).filter(n => !seen.has(n)).slice(0, 4); }
   }
+  if (last) last.tried = tried;
   throw last || aiErr('upstream_error');
 }
 function buildPrompt({ hasImage, description, correction, previous }) {
@@ -1725,7 +1735,7 @@ function handleAIError(e) {
     case 'bad_key': msg = 'Google odrzucił klucz Gemini. Sprawdź go w zakładce Cele albo wklej nowy.'; break;
     case 'region': msg = 'Google nie udostępnia darmowego Gemini API dla tego konta w Twoim regionie.'; break;
     case 'rate_limited': msg = 'Darmowy limit Gemini na tę chwilę się wyczerpał. Spróbuj za minutę, a dzienny limit odnowi się następnego dnia. Do tego czasu możesz dodawać z bazy produktów.'; retry = true; break;
-    case 'overloaded': msg = 'Serwery Gemini są teraz przeciążone. Spróbuj ponownie za chwilę.'; retry = true; break;
+    case 'overloaded': msg = 'Google odpowiada błędem serwera dla wszystkich dostępnych modeli Gemini. Spróbuj ponownie za kilka minut.'; retry = true; break;
     case 'network': msg = 'Nie udało się połączyć z Google. Sprawdź internet, a jeśli masz VPN albo blokadę reklam, wyłącz je na chwilę.'; retry = true; break;
     case 'refused': msg = 'Gemini nie przeanalizował tego zdjęcia. Spróbuj innego ujęcia albo opisz posiłek słowami.'; break;
     case 'no_model': msg = 'Dla tego klucza nie ma dostępnego modelu Gemini. Sprawdź klucz w Google AI Studio.'; break;
@@ -1734,7 +1744,8 @@ function handleAIError(e) {
     case 'app_error': msg = 'Wystąpił błąd w samej aplikacji, nie po stronie Google. Prześlij mi szczegóły poniżej, a poprawię to.'; retry = true; break;
     default: msg = 'Google zwrócił nieoczekiwany błąd. Spróbuj ponownie.'; retry = true;
   }
-  showError(msg, retry, detail);
+  const tried = e && e.tried && e.tried.length ? `Próbowane modele: ${e.tried.join(', ')}.` : '';
+  showError(msg, retry, [detail, tried].filter(Boolean).join(' '));
 }
 function showError(msg, retry, detail) {
   const d = draft;

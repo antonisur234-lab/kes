@@ -1,6 +1,6 @@
 // Kęs: pliki aplikacji z pamięci podręcznej, żeby działała też bez internetu.
 // Po każdej zmianie w aplikacji podbij numer wersji, wtedy telefony pobiorą nowe pliki.
-const CACHE = 'kes-v2';
+const CACHE = 'kes-v3';
 const SHELL = [
   './', './index.html', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './apple-touch-icon.png',
