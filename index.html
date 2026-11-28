@@ -1228,6 +1228,16 @@ function renderAdd() {
     segmented([['photo', 'Zdjęcie', 'camera'], ['text', 'Opis', 'pen'], ['food', 'Produkt', 'box']], addTab, t => { addTab = t; renderAdd(); }),
     addTab === 'photo' ? photoPanel() : addTab === 'text' ? textPanel() : foodPanel());
 }
+// zamienia odpowiedź Google przy sprawdzaniu klucza na zrozumiały komunikat, zawsze z oryginalną treścią
+function keyProblem(res) {
+  const m = res.msg || '', g = m ? ` Odpowiedź Google${res.status ? ` (kod ${res.status})` : ''}: „${m}”` : (res.status ? ` (kod ${res.status})` : '');
+  if (!res.status) return `Nie udało się połączyć z Google. Sprawdź internet, a jeśli masz VPN albo blokadę reklam, wyłącz je na chwilę.${g}`;
+  if (/location is not supported|not available in your country/i.test(m)) return `Google nie udostępnia darmowego Gemini API dla tego konta w Twoim regionie.${g}`;
+  if (res.status === 429) return `Limit zapytań na ten klucz chwilowo się wyczerpał. Klucz jest pewnie dobry, możesz zapisać go mimo to.${g}`;
+  if (/api[_ ]key[_ ]invalid|api key not valid/i.test(m)) return `Ten klucz jest nieprawidłowy. Skopiuj go jeszcze raz w całości.${g}`;
+  if (res.status === 403) return `Google zablokował ten klucz albo w projekcie nie jest włączone Gemini API. Utwórz nowy klucz w Google AI Studio.${g}`;
+  return `Google nie przyjął klucza.${g}`;
+}
 const maskKey = k => k.length > 12 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '••••';
 // konfiguracja darmowego klucza Gemini; ten sam formularz w panelu dodawania i w zakładce Cele
 function keyForm(after) {
@@ -1240,14 +1250,17 @@ function keyForm(after) {
   const inp = h('input', { id: 'gem-key', class: 'input', type: 'text', placeholder: 'Wklej klucz, np. AIza…', autocomplete: 'off', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'done', 'aria-label': 'Klucz Gemini' });
   const msg = h('p', { class: 'fine', 'aria-live': 'polite' });
   const save = h('button', { class: 'btn btn-primary btn-block', type: 'button' }, ic('check'), 'Zapisz klucz');
+  const force = h('button', { class: 'btn btn-glass btn-block', type: 'button', hidden: true }, 'Zapisz mimo to');
   const go = async () => {
-    const k = inp.value.trim();
+    const k = inp.value.replace(/\s+/g, '');
     if (!k) { inp.focus(); return; }
-    save.disabled = true; msg.textContent = 'Sprawdzam klucz…';
+    save.disabled = true; force.hidden = true; msg.textContent = 'Sprawdzam klucz…';
     const res = await checkKey(k);
     save.disabled = false;
-    if (res === 'ok') { setKey(k); toast('Klucz działa. Możesz robić zdjęcia.'); after(); return; }
-    msg.textContent = res === 'bad' ? 'Google odrzucił ten klucz. Skopiuj go jeszcze raz z Google AI Studio, w całości.' : 'Nie mogę sprawdzić klucza bez internetu. Spróbuj ponownie po połączeniu.';
+    if (res.ok) { setKey(k); toast('Klucz działa. Możesz robić zdjęcia.'); after(); return; }
+    msg.textContent = keyProblem(res);
+    force.hidden = false;
+    force.onclick = () => { setKey(k); toast('Zapisano klucz bez sprawdzenia'); after(); };
   };
   save.addEventListener('click', go);
   inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
@@ -1256,7 +1269,7 @@ function keyForm(after) {
       h('li', {}, 'Otwórz ', h('a', { href: 'https://aistudio.google.com/app/apikey', target: '_blank', rel: 'noopener' }, 'Google AI Studio'), ' i zaloguj się kontem Google.'),
       h('li', { text: 'Kliknij „Create API key” (Utwórz klucz API). Gdy zapyta o projekt, zostaw domyślny albo utwórz nowy.' }),
       h('li', { text: 'Skopiuj klucz (zwykle zaczyna się od „AIza”) i wklej go poniżej.' })),
-    inp, save, msg,
+    inp, save, msg, force,
     h('p', { class: 'fine', text: 'Klucz zostaje tylko na tym urządzeniu i trafia wyłącznie do Google. Darmowy plan nie wymaga karty, ale Google może w nim używać przesłanych zdjęć do ulepszania swoich modeli.' }));
 }
 function keyPanel() {
@@ -1538,13 +1551,15 @@ function setKey(k) {
   state.aiStatus = k ? 'ready' : 'nokey';
 }
 function initAI() { state.aiStatus = getKey() ? 'ready' : 'nokey'; state.aiImages = true; }
-const aiErr = (code, message) => ({ code, message: message || code });
+const aiErr = (code, message, status) => ({ code, message: message || code, status: status || 0 });
 async function checkKey(k) {
   try {
     const r = await fetch(`${GEMINI}models?pageSize=1`, { headers: { 'x-goog-api-key': k } });
-    if (r.ok) return 'ok';
-    return r.status >= 400 && r.status < 500 && r.status !== 429 ? 'bad' : 'net';
-  } catch (e) { return 'net'; }
+    if (r.ok) return { ok: true };
+    let msg = '';
+    try { const j = await r.json(); msg = (j.error && (j.error.message || j.error.status)) || ''; } catch (e) { /* bez treści */ }
+    return { ok: false, status: r.status, msg };
+  } catch (e) { return { ok: false, status: 0, msg: String((e && e.message) || e) }; }
 }
 async function blobToB64(blob) {
   const buf = new Uint8Array(await blob.arrayBuffer());
@@ -1566,16 +1581,19 @@ async function callGemini(model, body, key, signal) {
   try {
     r = await fetch(`${GEMINI}models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body), signal });
-  } catch (e) { throw aiErr(e && e.name === 'AbortError' ? 'cancelled' : 'network'); }
+  } catch (e) { throw e && e.name === 'AbortError' ? aiErr('cancelled') : aiErr('network', String((e && e.message) || e)); }
   if (r.ok) return r.json();
   let msg = '';
   try { const j = await r.json(); msg = (j.error && j.error.message) || ''; } catch (e) { /* bez treści */ }
-  if (r.status === 429) throw aiErr('rate_limited', msg);
-  if (r.status === 404) throw aiErr('no_model', msg);
-  if (r.status === 401 || r.status === 403 || /api key/i.test(msg)) throw aiErr('bad_key', msg);
-  if (r.status === 400 && /model/i.test(msg)) throw aiErr('no_model', msg);
-  if (r.status === 400) throw aiErr('bad_request', msg);
-  throw aiErr('upstream_error', msg);
+  const s = r.status;
+  if (/location is not supported|not available in your country/i.test(msg)) throw aiErr('region', msg, s);
+  if (s === 429) throw aiErr('rate_limited', msg, s);
+  if (s === 404) throw aiErr('no_model', msg, s);
+  if (s === 401 || s === 403 || /api key/i.test(msg)) throw aiErr('bad_key', msg, s);
+  if (s === 400 && /model/i.test(msg)) throw aiErr('no_model', msg, s);
+  if (s === 400) throw aiErr('bad_request', msg, s);
+  if (s >= 500) throw aiErr('overloaded', msg, s);
+  throw aiErr('upstream_error', msg, s);
 }
 async function discoverModel(key, fam) {
   try {
@@ -1620,7 +1638,7 @@ async function aiJSON(prompt, blob, signal) {
       }
     }
     // brak modelu albo wyczerpany limit: próbuję następnego, lżejszego modelu
-    if (!last || !['no_model', 'rate_limited'].includes(last.code)) throw last || aiErr('upstream_error');
+    if (!last || !['no_model', 'rate_limited', 'overloaded'].includes(last.code)) throw last || aiErr('upstream_error');
   }
   throw last || aiErr('upstream_error');
 }
@@ -1697,27 +1715,34 @@ async function analyze(correction) {
   }
 }
 function handleAIError(e) {
-  const code = (e && e.code) || 'upstream_error';
+  const code = (e && e.code) || 'app_error';
+  const raw = (e && e.message) || String(e);
+  const detail = code === 'app_error' ? `Szczegóły błędu: ${raw}`
+    : raw && raw !== code ? `Odpowiedź Google${e.status ? ` (kod ${e.status})` : ''}: „${raw}”` : '';
   let msg, retry = false;
   switch (code) {
     case 'no_key': dropDraft(); renderAdd(); return;
     case 'bad_key': msg = 'Google odrzucił klucz Gemini. Sprawdź go w zakładce Cele albo wklej nowy.'; break;
+    case 'region': msg = 'Google nie udostępnia darmowego Gemini API dla tego konta w Twoim regionie.'; break;
     case 'rate_limited': msg = 'Darmowy limit Gemini na tę chwilę się wyczerpał. Spróbuj za minutę, a dzienny limit odnowi się następnego dnia. Do tego czasu możesz dodawać z bazy produktów.'; retry = true; break;
-    case 'network': msg = 'Brak połączenia z internetem. Analiza zdjęć go wymaga, ale z bazy produktów skorzystasz offline.'; retry = true; break;
+    case 'overloaded': msg = 'Serwery Gemini są teraz przeciążone. Spróbuj ponownie za chwilę.'; retry = true; break;
+    case 'network': msg = 'Nie udało się połączyć z Google. Sprawdź internet, a jeśli masz VPN albo blokadę reklam, wyłącz je na chwilę.'; retry = true; break;
     case 'refused': msg = 'Gemini nie przeanalizował tego zdjęcia. Spróbuj innego ujęcia albo opisz posiłek słowami.'; break;
     case 'no_model': msg = 'Dla tego klucza nie ma dostępnego modelu Gemini. Sprawdź klucz w Google AI Studio.'; break;
-    case 'bad_request': msg = 'Gemini nie przyjął tego zapytania. Spróbuj innego zdjęcia albo krótszego opisu.'; break;
+    case 'bad_request': msg = 'Gemini nie przyjął tego zapytania.'; break;
     case 'invalid_json': case 'empty_completion': msg = 'Nie udało się odczytać wyniku analizy. Spróbuj ponownie.'; retry = true; break;
-    default: msg = 'Analiza została przerwana przez błąd po stronie Google. Spróbuj ponownie.'; retry = true;
+    case 'app_error': msg = 'Wystąpił błąd w samej aplikacji, nie po stronie Google. Prześlij mi szczegóły poniżej, a poprawię to.'; retry = true; break;
+    default: msg = 'Google zwrócił nieoczekiwany błąd. Spróbuj ponownie.'; retry = true;
   }
-  showError(msg, retry);
+  showError(msg, retry, detail);
 }
-function showError(msg, retry) {
+function showError(msg, retry, detail) {
   const d = draft;
   openSheet('Nie udało się');
   fill(sheetBody,
     d && d.preview ? h('div', { class: 'draft-photo' }, h('img', { src: d.preview, alt: 'Wybrane zdjęcie' })) : null,
     h('div', { class: 'notice warn' }, ic('sparkle'), h('p', { text: msg })),
+    detail ? h('p', { class: 'fine', text: detail }) : null,
     h('div', { class: 'actions' },
       retry && d ? h('button', { class: 'btn btn-primary btn-block', onclick: () => analyze() }, ic('refresh'), 'Spróbuj ponownie') : null,
       h('button', { class: 'btn btn-glass btn-block', onclick: () => { dropDraft(); if (state.aiStatus !== 'ready' || addTab === 'photo' && !state.aiImages) addTab = state.aiStatus === 'ready' ? 'text' : 'food'; renderAdd(); } }, 'Wróć do dodawania')));
