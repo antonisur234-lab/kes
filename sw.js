@@ -1,10 +1,9 @@
 // Kęs: pliki aplikacji z pamięci podręcznej, żeby działała też bez internetu.
 // Po każdej zmianie w aplikacji podbij numer wersji, wtedy telefony pobiorą nowe pliki.
-const CACHE = 'kes-v3';
+const CACHE = 'kes-v4';
 const SHELL = [
   './', './index.html', './manifest.webmanifest',
-  './icon-192.png', './icon-512.png', './apple-touch-icon.png',
-  'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js'
+  './icon-192.png', './icon-512.png', './apple-touch-icon.png'
 ];
 
 self.addEventListener('install', e => {
